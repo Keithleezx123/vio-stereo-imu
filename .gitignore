@@ -1,0 +1,30 @@
+# ── External dependencies (not part of this repo) ──────────────────────────
+depthai-core/
+mavlink-udp-proxy/
+keith.tar.gz
+
+# ── Compiled binaries ───────────────────────────────────────────────────────
+oak_d_vins_cpp/feature_tracker
+oak_d_vins_cpp/imu_check
+oak_d_vins_cpp/imu_axes
+oak_d_vins_cpp/imu_log
+VINS-Fusion/vins_estimator/vins_fusion
+
+# ── Build artifacts ─────────────────────────────────────────────────────────
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+_deps/
+*.a
+*.o
+*.so
+*.so.*
+
+# ── IMU calibration data (large, machine-specific) ──────────────────────────
+*.csv
+*_allan.png
+
+# ── Python cache ────────────────────────────────────────────────────────────
+__pycache__/
+*.pyc
