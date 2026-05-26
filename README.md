@@ -5,6 +5,121 @@ OAK-D) and `VINS-Fusion` to work correctly on the **OAK-D-W** with **depthai 3.x
 
 ---
 
+## Installation
+
+### System dependencies
+
+```bash
+sudo apt update
+sudo apt install -y \
+    build-essential cmake git pkg-config \
+    libusb-1.0-0-dev \
+    libopencv-dev \
+    libceres-dev \
+    curl zip unzip tar
+```
+
+- `libusb-1.0-0-dev` — USB communication with the OAK-D
+- `libopencv-dev` — used by both `feature_tracker` and `vins_estimator`
+- `libceres-dev` — nonlinear solver used by VINS-Fusion
+- `curl zip unzip tar` — needed by depthai's bundled vcpkg on first build
+
+### 1. Clone this repo
+
+```bash
+git clone https://github.com/YOUR_USERNAME/vio-stereo-imu.git
+cd vio-stereo-imu
+```
+
+### 2. Build depthai-core (3.x)
+
+depthai-core is a large build dependency (~7 GB after build) and is not included in
+this repo. Build it once and place it **at the repo root level** (alongside
+`oak_d_vins_cpp/`) so the relative path `../depthai-core` resolves correctly.
+
+The first build downloads vcpkg dependencies and takes 20–40 minutes on a Pi.
+
+```bash
+git clone https://github.com/luxonis/depthai-core --recursive
+cd depthai-core
+cmake -S. -Bbuild \
+    -DCMAKE_INSTALL_PREFIX=build/install \
+    -DDEPTHAI_BUILD_EXAMPLES=OFF
+cmake --build build --target install -j$(nproc)
+cd ..
+```
+
+After the build you should have:
+- `depthai-core/build/install/lib/cmake/depthai/` — cmake config files
+- `depthai-core/build/install/lib/libdynamic_calibration.so`
+- `depthai-core/build/vcpkg_installed/arm64-linux/lib/` — static vcpkg libs
+
+### 3. Build feature_tracker
+
+```bash
+cd oak_d_vins_cpp
+cmake -S. -B. -Ddepthai_DIR=../depthai-core/build/install/lib/cmake/depthai
+make -j$(nproc)
+cd ..
+```
+
+This produces four binaries in `oak_d_vins_cpp/`: `feature_tracker`, `imu_check`,
+`imu_axes`, and `imu_log`.
+
+### 4. Build VINS-Fusion
+
+```bash
+cd VINS-Fusion/vins_estimator
+cmake -S. -B.
+make -j2
+cd ../..
+```
+
+Use `-j2` rather than `-j$(nproc)` — the VINS-Fusion build is memory-heavy and can
+OOM-kill on a Pi with more parallel jobs.
+
+This produces `VINS-Fusion/vins_estimator/vins_fusion`.
+
+### 5. Build mavlink-udp-proxy (optional — ArduPilot integration only)
+
+```bash
+cd mavlink-udp-proxy
+git submodule update --init --recursive
+./build_it
+cd ..
+```
+
+---
+
+### Running
+
+Open three terminals from the repo root:
+
+**Terminal 1 — VINS estimator** (start this first):
+```bash
+cd VINS-Fusion/vins_estimator
+./vins_fusion oak_d.yaml
+```
+
+**Terminal 2 — feature tracker** (plug in the OAK-D first):
+```bash
+cd oak_d_vins_cpp
+./feature_tracker
+```
+
+**Terminal 3 — ArduPilot bridge** (optional):
+```bash
+cd mavlink-udp-proxy
+./mavlink_udp
+```
+
+Before the first run, verify the IMU is healthy with the device stationary:
+```bash
+cd oak_d_vins_cpp && ./imu_check
+```
+
+---
+
 ## 1. Build System — CMakeLists.txt
 
 The original 7-line CMakeLists.txt was completely rewritten. depthai 3.x ships a broken
@@ -402,10 +517,10 @@ Saves a log-log Allan deviation plot to `imu_log_allan.png` if matplotlib is ins
 
 | File | Purpose |
 |---|---|
-| `~/Documents/oak_d_vins_cpp/feature_tracker.cpp` | Main camera + IMU data pipeline |
-| `~/Documents/oak_d_vins_cpp/CMakeLists.txt` | Build system with manual depthai 3.x dep wiring |
-| `~/Documents/oak_d_vins_cpp/imu_check.cpp` | IMU hardware health diagnostic |
-| `~/Documents/oak_d_vins_cpp/imu_axes.cpp` | Live IMU axis display for deriving frame mapping |
-| `~/Documents/oak_d_vins_cpp/imu_log.cpp` | Records IMU CSV for Allan variance |
-| `~/Documents/oak_d_vins_cpp/allan_variance.py` | Computes noise params from IMU CSV |
-| `~/Documents/VINS-Fusion/vins_estimator/oak_d.yaml` | VINS-Fusion config (extrinsics, noise, flags) |
+| `oak_d_vins_cpp/feature_tracker.cpp` | Main camera + IMU data pipeline |
+| `oak_d_vins_cpp/CMakeLists.txt` | Build system with manual depthai 3.x dep wiring |
+| `oak_d_vins_cpp/imu_check.cpp` | IMU hardware health diagnostic |
+| `oak_d_vins_cpp/imu_axes.cpp` | Live IMU axis display for deriving frame mapping |
+| `oak_d_vins_cpp/imu_log.cpp` | Records IMU CSV for Allan variance |
+| `oak_d_vins_cpp/allan_variance.py` | Computes noise params from IMU CSV |
+| `VINS-Fusion/vins_estimator/oak_d.yaml` | VINS-Fusion config (extrinsics, noise, flags) |
