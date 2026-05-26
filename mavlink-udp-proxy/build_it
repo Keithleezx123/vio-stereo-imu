@@ -1,0 +1,2 @@
+#!/bin/bash
+g++ -O1 -g0 -Wall -Wno-address-of-packed-member -Wno-unused-result my_mavlink_udp.cpp -o mavlink_udp -lm
