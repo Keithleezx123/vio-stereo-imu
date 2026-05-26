@@ -27,7 +27,7 @@ sudo apt install -y \
 ### 1. Clone this repo
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/vio-stereo-imu.git
+git clone https://github.com/Keithleezx123/vio-stereo-imu.git
 cd vio-stereo-imu
 ```
 

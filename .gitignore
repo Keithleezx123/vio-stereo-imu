@@ -1,5 +1,4 @@
 # Excluded files
-keith.tar.gz
 
 # depthai-core: build dependency, too large for GitHub (7+ GB)
 depthai-core/
