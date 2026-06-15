@@ -89,6 +89,31 @@ git submodule update --init --recursive
 cd ..
 ```
 
+### 6. Build ground station ROS bridge (optional — visualisation via RViz)
+
+Run these steps on the **ground station PC**, not the Pi.
+
+```bash
+mkdir -p catkin_ws/src
+cd catkin_ws/src
+git clone https://github.com/chobitsfan/my_udp_ros.git
+cd ../..
+catkin_make
+```
+
+Edit the launch file and set the IP address to the Pi's IP:
+
+```bash
+nano catkin_ws/src/my_udp_ros/src/udp_ros.launch
+```
+
+Then to run:
+
+```bash
+source catkin_ws/devel/setup.bash
+roslaunch catkin_ws/src/udp_ros/src/udp_ros.launch
+```
+
 ---
 
 ### Running
