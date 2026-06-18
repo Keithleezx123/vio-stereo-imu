@@ -46,5 +46,5 @@ gyr_w: 4.0e-5       # gyroscope bias random work noise standard deviation.     #
 g_norm: 9.805         # gravity magnitude
 
 #unsynchronization parameters
-estimate_td: 1                      # online estimate time offset between camera and imu
+estimate_td: 0                      # camera and IMU share the same OAK-D hardware clock (getTimestampDevice), so td is truly 0
 td: 0.00                             # initial value of time offset. unit: s. readed image clock + td = real image clock (IMU clock)

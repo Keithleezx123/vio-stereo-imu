@@ -36,6 +36,13 @@ struct MyPoint2d {
     }
 };
 
+struct CamData {
+    cv::Mat K;       // 3x3 raw intrinsics
+    cv::Mat D;       // 1x4 KB distortion [k1,k2,k3,k4]
+    cv::Mat R_rect;  // 3x3 rectification rotation (for disparity-based pairing)
+    cv::Mat P_rect;  // 3x4 rectified projection matrix (for disparity-based pairing)
+};
+
 double big_buf[12*1024/sizeof(double)];
 bool gogogo = true;
 
@@ -43,46 +50,62 @@ void sig_func(int sig) {
     gogogo = false;
 }
 
-// Returns rectified intrinsics and stereo baseline in metres.
-// getCameraExtrinsics on depthai returns translation in centimetres.
-void calc_rect_cam_intri(dai::CalibrationHandler calibData,
-                         double* f, double* cx, double* cy, double* baseline_m) {
-    auto l_intrinsics = calibData.getCameraIntrinsics(dai::CameraBoardSocket::CAM_B, 640, 400);
-    float data[9];
-    int i = -1;
-    for (auto row : l_intrinsics) {
-        for (auto val : row) {
-            data[++i] = val;
-        }
-    }
-    cv::Mat l_m = cv::Mat(3, 3, CV_32FC1, data);
+// Reads raw KB fisheye calibration from device and computes stereo rectification
+// transforms. R_rect / P_rect are only needed for the disparity-based left-right
+// feature pairing; features sent to VINS use the raw undistorted normalised coords.
+// getCameraExtrinsics translation is in centimetres; we convert to metres.
+void calc_fisheye_cam_data(dai::CalibrationHandler calibData,
+                           CamData* left, CamData* right,
+                           double* baseline_m) {
+    auto l_intr = calibData.getCameraIntrinsics(dai::CameraBoardSocket::CAM_B, 640, 400);
+    left->K = (cv::Mat_<double>(3,3) <<
+        l_intr[0][0], l_intr[0][1], l_intr[0][2],
+        l_intr[1][0], l_intr[1][1], l_intr[1][2],
+        l_intr[2][0], l_intr[2][1], l_intr[2][2]);
 
-    auto r_intrinsics = calibData.getCameraIntrinsics(dai::CameraBoardSocket::CAM_C, 640, 400);
-    i = -1;
-    for (auto row : r_intrinsics) {
-        for (auto val : row) {
-            data[++i] = val;
-        }
-    }
-    cv::Mat r_m = cv::Mat(3, 3, CV_32FC1, data);
+    auto r_intr = calibData.getCameraIntrinsics(dai::CameraBoardSocket::CAM_C, 640, 400);
+    right->K = (cv::Mat_<double>(3,3) <<
+        r_intr[0][0], r_intr[0][1], r_intr[0][2],
+        r_intr[1][0], r_intr[1][1], r_intr[1][2],
+        r_intr[2][0], r_intr[2][1], r_intr[2][2]);
 
     auto l_d = calibData.getDistortionCoefficients(dai::CameraBoardSocket::CAM_B);
+    left->D = (cv::Mat_<double>(1,4) << l_d[0], l_d[1], l_d[2], l_d[3]);
+
     auto r_d = calibData.getDistortionCoefficients(dai::CameraBoardSocket::CAM_C);
+    right->D = (cv::Mat_<double>(1,4) << r_d[0], r_d[1], r_d[2], r_d[3]);
+
     // getCameraExtrinsics translation is in centimetres
-    auto extrinsics = calibData.getCameraExtrinsics(dai::CameraBoardSocket::CAM_B, dai::CameraBoardSocket::CAM_C);
+    auto ext = calibData.getCameraExtrinsics(dai::CameraBoardSocket::CAM_B, dai::CameraBoardSocket::CAM_C);
+    cv::Mat R = (cv::Mat_<double>(3,3) <<
+        ext[0][0], ext[0][1], ext[0][2],
+        ext[1][0], ext[1][1], ext[1][2],
+        ext[2][0], ext[2][1], ext[2][2]);
+    cv::Mat T = (cv::Mat_<double>(3,1) <<
+        ext[0][3] / 100.0,
+        ext[1][3] / 100.0,
+        ext[2][3] / 100.0);
 
-    cv::Mat r = (cv::Mat_<double>(3,3) << extrinsics[0][0], extrinsics[0][1], extrinsics[0][2], extrinsics[1][0], extrinsics[1][1], extrinsics[1][2], extrinsics[2][0], extrinsics[2][1], extrinsics[2][2]);
-    cv::Mat t = (cv::Mat_<double>(3,1) << extrinsics[0][3], extrinsics[1][3], extrinsics[2][3]);
-    cv::Mat r1, r2, p1, p2, q;
-    cv::stereoRectify(l_m, l_d, r_m, r_d, cv::Size(640, 400), r, t, r1, r2, p1, p2, q, cv::CALIB_ZERO_DISPARITY, 0);
+    cv::Mat R1, R2, P1, P2, Q;
+    // balance=0.0 → crop to valid pixels only (same effect as alpha=0 in stereoRectify)
+    cv::fisheye::stereoRectify(left->K, left->D, right->K, right->D,
+                               cv::Size(640, 400), R, T,
+                               R1, R2, P1, P2, Q,
+                               cv::CALIB_ZERO_DISPARITY,
+                               cv::Size(640, 400), 0.0);
 
-    *f  = p1.at<double>(0, 0);
-    *cx = p1.at<double>(0, 2);
-    *cy = p1.at<double>(1, 2);
-    // P2[0,3] = -f * Tx_cm  →  Tx_cm = -P2[0,3]/f  →  Tx_m = Tx_cm/100
-    *baseline_m = -p2.at<double>(0, 3) / (*f) / 100.0;
+    left->R_rect  = R1;
+    left->P_rect  = P1;
+    right->R_rect = R2;
+    right->P_rect = P2;
 
-    std::cout << "Rectified: f=" << *f << "  cx=" << *cx << "  cy=" << *cy
+    // T is in metres so P2[0,3] = -f * baseline_m
+    *baseline_m = -P2.at<double>(0, 3) / P2.at<double>(0, 0);
+
+    double f  = P1.at<double>(0, 0);
+    double cx = P1.at<double>(0, 2);
+    double cy = P1.at<double>(1, 2);
+    std::cout << "Fisheye rectified: f=" << f << "  cx=" << cx << "  cy=" << cy
               << "  baseline=" << (*baseline_m * 1000.0) << " mm\n";
     std::cout << "  yaml body_T_cam0 y= " <<  (*baseline_m / 2.0) << "\n";
     std::cout << "  yaml body_T_cam1 y= " << -(*baseline_m / 2.0) << "\n";
@@ -166,17 +189,19 @@ int main(int argc, char **argv) {
     imu->setMaxBatchReports(10);
 
     // Linking
+    // StereoDepth still receives raw frames and rectifies internally (for disparity output).
+    // Feature trackers receive raw unrectified frames; KB undistortion happens on the host.
     monoLeft->out.link(depth->left);
-    depth->rectifiedLeft.link(featureTrackerLeft->inputImage);
+    monoLeft->out.link(featureTrackerLeft->inputImage);
 
     monoRight->out.link(depth->right);
-    depth->rectifiedRight.link(featureTrackerRight->inputImage);
+    monoRight->out.link(featureTrackerRight->inputImage);
 
     // Create output queues directly on node outputs (replaces XLinkOut + getOutputQueue)
-    auto outputFeaturesLeftQueue = featureTrackerLeft->outputFeatures.createOutputQueue(1, false);
+    auto outputFeaturesLeftQueue  = featureTrackerLeft->outputFeatures.createOutputQueue(1, false);
     auto outputFeaturesRightQueue = featureTrackerRight->outputFeatures.createOutputQueue(1, false);
     auto disp_queue = depth->disparity.createOutputQueue(1, false);
-    auto imuQueue = imu->out.createOutputQueue(5, false);
+    auto imuQueue   = imu->out.createOutputQueue(5, false);
 
     // Build and start pipeline
     pipeline.build();
@@ -195,25 +220,14 @@ int main(int argc, char **argv) {
     }
 
     dai::CalibrationHandler calibData = device->readCalibration2();
-    double f, cx, cy, baseline_m;
-    calc_rect_cam_intri(calibData, &f, &cx, &cy, &baseline_m);
-    double l_inv_k11 = 1.0 / f;
-    double l_inv_k13 = -cx / f;
-    double l_inv_k22 = 1.0 / f;
-    double l_inv_k23 = -cy / f;
-    double r_inv_k11 = 1.0 / f;
-    double r_inv_k13 = -cx / f;
-    double r_inv_k22 = 1.0 / f;
-    double r_inv_k23 = -cy / f;
-
-    //device->setLogOutputLevel(dai::LogLevel::DEBUG);
-    //device->setLogLevel(dai::LogLevel::DEBUG);
+    CamData l_cam, r_cam;
+    double baseline_m;
+    calc_fisheye_cam_data(calibData, &l_cam, &r_cam, &baseline_m);
 
     int l_seq = -1, r_seq = -2, disp_seq = -3;
     std::vector<std::uint8_t> disp_frame;
     std::vector<dai::TrackedFeature> l_features, r_features;
     std::map<int, MyPoint2d> l_prv_features, r_prv_features;
-    std::map<int, dai::Point2f> r_cur_features;
     std::chrono::time_point<std::chrono::steady_clock, std::chrono::steady_clock::duration> features_tp, prv_features_tp;
     std::map<int, int> lr_id_mapping;
 
@@ -232,29 +246,21 @@ int main(int argc, char **argv) {
             l_features = data->trackedFeatures;
             l_seq = data->getSequenceNum();
             features_tp = data->getTimestampDevice();
-            //std::cout << "l ft " << l_seq << " latency:" << std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - features_tp).count() << " ms\n";
         }
         if (auto data = outputFeaturesRightQueue->tryGet<dai::TrackedFeatures>()) {
             r_features = data->trackedFeatures;
             r_seq = data->getSequenceNum();
-            //std::cout << "r ft " << r_seq << " latency:" << std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - data->getTimestamp()).count() << " ms\n";
-            r_cur_features.clear();
-            for (const auto &feature : r_features) {
-                r_cur_features[feature.id] = feature.position;
-            }
         }
         if (auto disp_data = disp_queue->tryGet<dai::ImgFrame>()) {
             disp_seq = disp_data->getSequenceNum();
             auto raw = disp_data->getData();
             disp_frame.assign(raw.begin(), raw.end());
-            //std::cout << "stereo " << disp_seq << " latency:" << std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - disp_data->getTimestamp()).count() << " ms\n";
         }
         if (auto imuData = imuQueue->tryGet<dai::IMUData>()) {
             auto imuPackets = imuData->packets;
             for(const auto& imuPacket : imuPackets) {
                 auto& acc = imuPacket.acceleroMeter;
                 auto& gyro = imuPacket.gyroscope;
-                //std::cout << "imu latency, acc:" << std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - acc.getTimestamp()).count() << " ms, gyro:" << std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - gyro.getTimestamp()).count() << " ms\n";
                 big_buf[0] = std::chrono::duration<double>(gyro.getTimestampDevice().time_since_epoch()).count();
                 // translate to ros frame, easier to understand in rviz
                 if (dev_type == OAK_D) {
@@ -283,24 +289,52 @@ int main(int argc, char **argv) {
         }
 
         if (l_seq == r_seq && r_seq == disp_seq) {
-            //auto t1 = std::chrono::steady_clock::now();
             l_seq = -1;
             r_seq = -2;
             disp_seq = -3;
-            std::map<int , MyPoint2d> features;
+
+            // Batch KB undistortion for this frame's features.
+            // l_un / r_un → normalised bearing coords sent to VINS.
+            // l_rect / r_rect → rectified pixel coords used only for disparity-based pairing.
+            std::vector<cv::Point2f> l_raw, r_raw;
+            l_raw.reserve(l_features.size());
+            r_raw.reserve(r_features.size());
+            for (const auto& f : l_features) l_raw.push_back({f.position.x, f.position.y});
+            for (const auto& f : r_features) r_raw.push_back({f.position.x, f.position.y});
+
+            std::vector<cv::Point2f> l_un, r_un, l_rect, r_rect;
+            if (!l_raw.empty()) {
+                cv::fisheye::undistortPoints(l_raw, l_un,   l_cam.K, l_cam.D);
+                cv::fisheye::undistortPoints(l_raw, l_rect, l_cam.K, l_cam.D, l_cam.R_rect, l_cam.P_rect);
+            }
+            if (!r_raw.empty()) {
+                cv::fisheye::undistortPoints(r_raw, r_un,   r_cam.K, r_cam.D);
+                cv::fisheye::undistortPoints(r_raw, r_rect, r_cam.K, r_cam.D, r_cam.R_rect, r_cam.P_rect);
+            }
+
+            // Right feature id → index for O(log n) lookup
+            std::map<int, size_t> r_id_idx;
+            for (size_t i = 0; i < r_features.size(); ++i)
+                r_id_idx[r_features[i].id] = i;
+
+            std::map<int, MyPoint2d> features;
             int c = 0;
             big_buf[1] = std::chrono::duration<double>(features_tp.time_since_epoch()).count();
             double* buf_ptr = big_buf + 2;
-            for (const auto &l_feature : l_features) {
+
+            for (size_t i = 0; i < l_features.size(); ++i) {
+                const auto& l_feature = l_features[i];
                 float x = l_feature.position.x;
                 float y = l_feature.position.y;
-                double cur_un_x = l_inv_k11 * x + l_inv_k13;
-                double cur_un_y = l_inv_k22 * y + l_inv_k23;
+                double cur_un_x = l_un[i].x;
+                double cur_un_y = l_un[i].y;
                 features[l_feature.id] = MyPoint2d(cur_un_x, cur_un_y);
+
                 auto lr_id = lr_id_mapping.find(l_feature.id);
                 if (lr_id != lr_id_mapping.end()) {
-                    auto r_feature = r_cur_features.find(lr_id->second);
-                    if (r_feature != r_cur_features.end()) {
+                    auto r_it = r_id_idx.find(lr_id->second);
+                    if (r_it != r_id_idx.end()) {
+                        size_t ri = r_it->second;
                         double dt = std::chrono::duration<double>(features_tp - prv_features_tp).count();
                         double vx = 0, vy = 0;
                         auto prv_pos = l_prv_features.find(l_feature.id);
@@ -316,43 +350,46 @@ int main(int argc, char **argv) {
                         buf_ptr[5] = vx;
                         buf_ptr[6] = vy;
 
-                        x = r_feature->second.x;
-                        y = r_feature->second.y;
-                        vx = 0;
-                        vy = 0;
-                        cur_un_x = r_inv_k11 * x + r_inv_k13;
-                        cur_un_y = r_inv_k22 * y + r_inv_k23;
-                        prv_pos = r_prv_features.find(r_feature->first);
+                        double r_un_x = r_un[ri].x;
+                        double r_un_y = r_un[ri].y;
+                        float rx = r_features[ri].position.x;
+                        float ry = r_features[ri].position.y;
+                        vx = 0; vy = 0;
+                        prv_pos = r_prv_features.find(r_features[ri].id);
                         if (prv_pos != r_prv_features.end()) {
-                            vx = (cur_un_x - prv_pos->second.x) / dt;
-                            vy = (cur_un_y - prv_pos->second.y) / dt;
+                            vx = (r_un_x - prv_pos->second.x) / dt;
+                            vy = (r_un_y - prv_pos->second.y) / dt;
                         }
-                        buf_ptr[7] = cur_un_x;
-                        buf_ptr[8] = cur_un_y;
-                        buf_ptr[9] = x;
-                        buf_ptr[10] = y;
+                        buf_ptr[7]  = r_un_x;
+                        buf_ptr[8]  = r_un_y;
+                        buf_ptr[9]  = rx;
+                        buf_ptr[10] = ry;
                         buf_ptr[11] = vx;
                         buf_ptr[12] = vy;
 
-                        if (c < 118) {
-                            ++c;
-                            buf_ptr += 13;
-                        }
-
+                        if (c < 118) { ++c; buf_ptr += 13; }
                         continue;
                     }
                 }
-                float row = roundf(y);
-                float col = roundf(x);
+
+                // No existing lr match — use disparity to find right correspondent.
+                // Disparity frame is in rectified space, so use l_rect coords for lookup.
+                float rect_x = l_rect[i].x;
+                float rect_y = l_rect[i].y;
+                float row = roundf(rect_y);
+                float col = roundf(rect_x);
+                if (row < 0) row = 0;
                 if (row > CAM_H - 1) row = CAM_H - 1;
+                if (col < 0) col = 0;
                 if (col > CAM_W - 1) col = CAM_W - 1;
-                int disp = disp_frame[row * CAM_W + col];
+                int disp = disp_frame[(int)row * CAM_W + (int)col];
                 if (disp > 0) {
-                    for (const auto &r_feature : r_features) {
-                        float dy = y - r_feature.position.y;
-                        float dx = x - disp - r_feature.position.x;
-                        if (dy * dy + dx * dx <= PAIR_DIST_SQ) { //pair found
-                            lr_id_mapping[l_feature.id] = r_feature.id;
+                    for (size_t ri = 0; ri < r_features.size(); ++ri) {
+                        // Right feature positions compared in rectified space
+                        float dy = rect_y - r_rect[ri].y;
+                        float dx = rect_x - disp - r_rect[ri].x;
+                        if (dy * dy + dx * dx <= PAIR_DIST_SQ) {
+                            lr_id_mapping[l_feature.id] = r_features[ri].id;
                             double dt = std::chrono::duration<double>(features_tp - prv_features_tp).count();
                             double vx = 0, vy = 0;
                             auto prv_pos = l_prv_features.find(l_feature.id);
@@ -368,34 +405,30 @@ int main(int argc, char **argv) {
                             buf_ptr[5] = vx;
                             buf_ptr[6] = vy;
 
-                            x = r_feature.position.x;
-                            y = r_feature.position.y;
-                            vx = 0;
-                            vy = 0;
-                            cur_un_x = r_inv_k11 * x + r_inv_k13;
-                            cur_un_y = r_inv_k22 * y + r_inv_k23;
-                            prv_pos = r_prv_features.find(r_feature.id);
+                            double r_un_x = r_un[ri].x;
+                            double r_un_y = r_un[ri].y;
+                            float rx = r_features[ri].position.x;
+                            float ry = r_features[ri].position.y;
+                            vx = 0; vy = 0;
+                            prv_pos = r_prv_features.find(r_features[ri].id);
                             if (prv_pos != r_prv_features.end()) {
-                                vx = (cur_un_x - prv_pos->second.x) / dt;
-                                vy = (cur_un_y - prv_pos->second.y) / dt;
+                                vx = (r_un_x - prv_pos->second.x) / dt;
+                                vy = (r_un_y - prv_pos->second.y) / dt;
                             }
-                            buf_ptr[7] = cur_un_x;
-                            buf_ptr[8] = cur_un_y;
-                            buf_ptr[9] = x;
-                            buf_ptr[10] = y;
+                            buf_ptr[7]  = r_un_x;
+                            buf_ptr[8]  = r_un_y;
+                            buf_ptr[9]  = rx;
+                            buf_ptr[10] = ry;
                             buf_ptr[11] = vx;
                             buf_ptr[12] = vy;
 
-                            if (c < 118) {
-                                ++c;
-                                buf_ptr += 13;
-                            }
-
+                            if (c < 118) { ++c; buf_ptr += 13; }
                             break;
                         }
                     }
                 }
             }
+
             ccc++;
             if (ccc > 60) {
                 ccc = 0;
@@ -408,11 +441,8 @@ int main(int argc, char **argv) {
             l_prv_features = features;
             prv_features_tp = features_tp;
             r_prv_features.clear();
-            for (const auto &r_feature : r_features) {
-                r_prv_features[r_feature.id] = MyPoint2d(r_inv_k11 * r_feature.position.x + r_inv_k13, r_inv_k22 * r_feature.position.y + r_inv_k23);
-            }
-            //auto t2 = std::chrono::steady_clock::now();
-            //std::cout << pp_msg.points.size() << " points, " << std::chrono::duration<float, std::milli>(t2-t1).count() << " ms\n";
+            for (size_t i = 0; i < r_features.size(); ++i)
+                r_prv_features[r_features[i].id] = MyPoint2d(r_un[i].x, r_un[i].y);
         }
     }
 

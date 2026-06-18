@@ -1,8 +1,8 @@
 /*******************************************************
  * Copyright (C) 2019, Aerial Robotics Group, Hong Kong University of Science and Technology
- * 
+ *
  * This file is part of VINS.
- * 
+ *
  * Licensed under the GNU General Public License v3.0;
  * you may not use this file except in compliance with the License.
  *******************************************************/
@@ -26,11 +26,41 @@ bool PoseLocalParameterization::Plus(const double *x, const double *delta, doubl
 
     return true;
 }
-bool PoseLocalParameterization::ComputeJacobian(const double *x, double *jacobian) const
+
+bool PoseLocalParameterization::PlusJacobian(const double *x, double *jacobian) const
 {
     Eigen::Map<Eigen::Matrix<double, 7, 6, Eigen::RowMajor>> j(jacobian);
     j.topRows<6>().setIdentity();
     j.bottomRows<1>().setZero();
+
+    return true;
+}
+
+bool PoseLocalParameterization::Minus(const double *y, const double *x, double *delta) const
+{
+    delta[0] = y[0] - x[0];
+    delta[1] = y[1] - x[1];
+    delta[2] = y[2] - x[2];
+
+    Eigen::Map<const Eigen::Quaterniond> q_x(x + 3);
+    Eigen::Map<const Eigen::Quaterniond> q_y(y + 3);
+    Eigen::Quaterniond q_diff = q_x.conjugate() * q_y;
+    if (q_diff.w() < 0) q_diff.coeffs() = -q_diff.coeffs();
+    // Inverse of the small-angle deltaQ approximation used in Plus
+    delta[3] = 2.0 * q_diff.x();
+    delta[4] = 2.0 * q_diff.y();
+    delta[5] = 2.0 * q_diff.z();
+
+    return true;
+}
+
+bool PoseLocalParameterization::MinusJacobian(const double *x, double *jacobian) const
+{
+    // 6x7 row-major. The 7th ambient coordinate (qw) lies in the null space of
+    // the tangent projection, so its column is zero.
+    Eigen::Map<Eigen::Matrix<double, 6, 7, Eigen::RowMajor>> j(jacobian);
+    j.leftCols<6>().setIdentity();
+    j.rightCols<1>().setZero();
 
     return true;
 }

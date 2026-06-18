@@ -3,7 +3,20 @@ set(CMAKE_BUILD_TYPE "Release")
 project(FeatureTracker)
 
 set(DEPTHAI_BUILD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../depthai-core/build")
-set(VCPKG_LIB "${DEPTHAI_BUILD_DIR}/vcpkg_installed/arm64-linux/lib")
+
+# Auto-detect the vcpkg triplet directory (x64-linux, arm64-linux, etc.)
+file(GLOB _vcpkg_triplet_dirs LIST_DIRECTORIES true "${DEPTHAI_BUILD_DIR}/vcpkg_installed/*")
+foreach(_d ${_vcpkg_triplet_dirs})
+    if(NOT "${_d}" MATCHES "/vcpkg$")
+        set(VCPKG_LIB "${_d}/lib")
+        break()
+    endif()
+endforeach()
+message(STATUS "vcpkg lib dir: ${VCPKG_LIB}")
+
+# Expose depthai's bundled deps (nlohmann_json, etc.) to find_package
+list(APPEND CMAKE_PREFIX_PATH "${DEPTHAI_BUILD_DIR}/install/share/cmake"
+                               "${DEPTHAI_BUILD_DIR}/install")
 
 # --- Create imported targets for depthai's transitive deps ---
 # These are what depthaiTargets.cmake references but doesn't define.
@@ -36,21 +49,48 @@ add_vcpkg_static(mp4v2::mp4v2        libmp4v2.a)
 add_vcpkg_static(protobuf::libprotobuf libprotobuf.a)
 add_vcpkg_static(apriltag::apriltag  libapriltag.a)
 
-# Use system dynamic OpenSSL (libcpr.a was built against system OpenSSL 3.0)
+# Locate system shared libs using the multiarch path (works on x86_64 and aarch64).
+# We search for the versioned soname directly because the -dev symlink (libssl.so)
+# may not be installed.
+set(_syslib_dir "/usr/lib/${CMAKE_LIBRARY_ARCHITECTURE}")
+foreach(_lib ssl.so.3 ssl.so)
+    if(EXISTS "${_syslib_dir}/lib${_lib}")
+        set(SYS_SSL_LIB "${_syslib_dir}/lib${_lib}")
+        break()
+    endif()
+endforeach()
+foreach(_lib crypto.so.3 crypto.so)
+    if(EXISTS "${_syslib_dir}/lib${_lib}")
+        set(SYS_CRYPTO_LIB "${_syslib_dir}/lib${_lib}")
+        break()
+    endif()
+endforeach()
+foreach(_lib curl-gnutls.so.4 curl-gnutls.so curl.so.4 curl.so)
+    if(EXISTS "${_syslib_dir}/lib${_lib}")
+        set(SYS_CURL_LIB "${_syslib_dir}/lib${_lib}")
+        break()
+    endif()
+endforeach()
+foreach(_var SYS_SSL_LIB SYS_CRYPTO_LIB SYS_CURL_LIB)
+    if(NOT ${_var})
+        message(FATAL_ERROR "${_var} not found under ${_syslib_dir}")
+    endif()
+    message(STATUS "${_var}: ${${_var}}")
+endforeach()
+
 if(NOT TARGET OpenSSL::SSL)
     add_library(OpenSSL::SSL SHARED IMPORTED)
-    set_target_properties(OpenSSL::SSL PROPERTIES IMPORTED_LOCATION "/lib/aarch64-linux-gnu/libssl.so.3")
+    set_target_properties(OpenSSL::SSL PROPERTIES IMPORTED_LOCATION "${SYS_SSL_LIB}")
 endif()
 if(NOT TARGET OpenSSL::Crypto)
     add_library(OpenSSL::Crypto SHARED IMPORTED)
-    set_target_properties(OpenSSL::Crypto PROPERTIES IMPORTED_LOCATION "/lib/aarch64-linux-gnu/libcrypto.so.3")
+    set_target_properties(OpenSSL::Crypto PROPERTIES IMPORTED_LOCATION "${SYS_CRYPTO_LIB}")
 endif()
 
 # cpr was built against system GnuTLS curl, so link system shared lib
 if(NOT TARGET CURL::libcurl_static)
     add_library(CURL::libcurl_static SHARED IMPORTED)
-    set_target_properties(CURL::libcurl_static PROPERTIES
-        IMPORTED_LOCATION "/lib/aarch64-linux-gnu/libcurl-gnutls.so.4")
+    set_target_properties(CURL::libcurl_static PROPERTIES IMPORTED_LOCATION "${SYS_CURL_LIB}")
 endif()
 
 add_vcpkg_static(cpr::cpr            libcpr.a)
@@ -68,15 +108,20 @@ find_package(OpenCV REQUIRED)
 # Collect all vcpkg static libs (protobuf needs abseil, etc.)
 file(GLOB VCPKG_ALL_STATIC_LIBS "${VCPKG_LIB}/lib*.a")
 
+# System shared libs referenced by the vcpkg static libs
+set(SYS_SHARED_LIBS
+    -Wl,--no-as-needed
+    ${SYS_CURL_LIB}
+    ${SYS_SSL_LIB}
+    ${SYS_CRYPTO_LIB}
+    -Wl,--as-needed
+)
+
 add_executable(feature_tracker feature_tracker.cpp)
 target_link_libraries(feature_tracker
     ${OpenCV_LIBS}
     depthai::core
-    -Wl,--no-as-needed
-    /lib/aarch64-linux-gnu/libcurl-gnutls.so.4
-    /lib/aarch64-linux-gnu/libssl.so.3
-    /lib/aarch64-linux-gnu/libcrypto.so.3
-    -Wl,--as-needed
+    ${SYS_SHARED_LIBS}
     -Wl,--start-group
     ${VCPKG_ALL_STATIC_LIBS}
     -Wl,--end-group
@@ -85,11 +130,7 @@ target_link_libraries(feature_tracker
 add_executable(imu_log imu_log.cpp)
 target_link_libraries(imu_log
     depthai::core
-    -Wl,--no-as-needed
-    /lib/aarch64-linux-gnu/libcurl-gnutls.so.4
-    /lib/aarch64-linux-gnu/libssl.so.3
-    /lib/aarch64-linux-gnu/libcrypto.so.3
-    -Wl,--as-needed
+    ${SYS_SHARED_LIBS}
     -Wl,--start-group
     ${VCPKG_ALL_STATIC_LIBS}
     -Wl,--end-group
@@ -98,11 +139,7 @@ target_link_libraries(imu_log
 add_executable(imu_axes imu_axes.cpp)
 target_link_libraries(imu_axes
     depthai::core
-    -Wl,--no-as-needed
-    /lib/aarch64-linux-gnu/libcurl-gnutls.so.4
-    /lib/aarch64-linux-gnu/libssl.so.3
-    /lib/aarch64-linux-gnu/libcrypto.so.3
-    -Wl,--as-needed
+    ${SYS_SHARED_LIBS}
     -Wl,--start-group
     ${VCPKG_ALL_STATIC_LIBS}
     -Wl,--end-group
@@ -112,13 +149,7 @@ add_executable(imu_check imu_check.cpp)
 target_link_libraries(imu_check
     ${OpenCV_LIBS}
     depthai::core
-    # Force-include system shared libs that static vcpkg libs depend on
-    -Wl,--no-as-needed
-    /lib/aarch64-linux-gnu/libcurl-gnutls.so.4
-    /lib/aarch64-linux-gnu/libssl.so.3
-    /lib/aarch64-linux-gnu/libcrypto.so.3
-    -Wl,--as-needed
-    # All vcpkg static libs in a group to resolve circular deps (abseil, etc.)
+    ${SYS_SHARED_LIBS}
     -Wl,--start-group
     ${VCPKG_ALL_STATIC_LIBS}
     -Wl,--end-group
